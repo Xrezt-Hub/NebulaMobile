@@ -1,0 +1,109 @@
+name: Build Nebula Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      roblox_apk_url:
+        description: Direct Roblox APK URL
+        required: true
+        default: "https://d.apkpure.com/b/APK/com.roblox.client?version=latest"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Nebula source
+        uses: actions/checkout@v4
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android components
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apktool curl unzip zip python3
+
+      - name: Build Nebula overlay DEX
+        run: bash tools/build_overlay.sh
+
+      - name: Download Roblox
+        run: |
+          mkdir -p work
+          python3 tools/fetch_roblox.py \
+            "${{ inputs.roblox_apk_url }}" \
+            work/Roblox.apk
+
+      - name: Inspect original Roblox signature
+        run: |
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
+            verify --print-certs work/Roblox.apk
+
+      - name: Decode Roblox
+        run: apktool d -f work/Roblox.apk -o work/decoded
+
+      - name: Register Nebula bootstrap
+        run: |
+          python3 tools/patch_manifest.py \
+            work/decoded/AndroidManifest.xml
+
+      - name: Rebuild modified Roblox
+        run: apktool b work/decoded -o work/merged.apk
+
+      - name: Inject Nebula bytecode
+        run: |
+          python3 tools/add_dex.py \
+            work/merged.apk \
+            build/dex/classes.dex \
+            work/Nebula-merged.apk
+
+      - name: Sign modified client
+        run: |
+          mkdir -p output
+
+          keytool -genkeypair \
+            -keystore work/nebula.keystore \
+            -storepass nebula-build \
+            -keypass nebula-build \
+            -alias nebula \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Nebula Local Build"
+
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" \
+            -f -p 4 \
+            work/Nebula-merged.apk \
+            output/Nebula-Roblox-Reno7-arm64.apk
+
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+            --ks work/nebula.keystore \
+            --ks-pass pass:nebula-build \
+            --key-pass pass:nebula-build \
+            output/Nebula-Roblox-Reno7-arm64.apk
+
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
+            verify --verbose \
+            output/Nebula-Roblox-Reno7-arm64.apk
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nebula-Roblox-Reno7-arm64
+          path: output/Nebula-Roblox-Reno7-arm64.apk
+          if-no-files-found: error
